@@ -1,44 +1,61 @@
-// 校验像素画数据：行宽一致 + 字符都在调色板中
-import { readFileSync } from 'node:fs';
+// 校验像素画数据：行宽一致 + 所有字符都在调色板中
+// 直接用 esbuild-free 方式：动态 import TS 不行，改用 tsx 不可用时退化为正则。
+// 简单方案：用 Vite 的依赖 esbuild 转译后 import。
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { transformSync } from 'esbuild';
 
-const src = readFileSync(new URL('../src/art/sprites.ts', import.meta.url), 'utf8');
-
-// 提取所有字符画数组（简易解析：连续的 '....' 字符串行）
-const artBlocks = {};
-const blockRegex = /const (\w+_BASE)|(idle|walk|portrait):\s*\[/g;
-
-// 直接用 TS 转译太重，改用正则抽取每个字符串字面量按上下文分组校验
-const lines = src.split('\n');
-let currentName = null;
-let currentRows = [];
-const results = [];
-
-for (const line of lines) {
-  const nameMatch = line.match(/const (\w+_BASE)\s*=|^\s*(idle|walk|portrait):\s*\[/);
-  const strMatch = line.match(/^\s*'([.\w]+)',\s*$/);
-  if (nameMatch) {
-    if (currentName && currentRows.length) results.push([currentName, currentRows]);
-    currentName = nameMatch[1] || nameMatch[2];
-    currentRows = [];
-  } else if (strMatch && currentName) {
-    currentRows.push(strMatch[1]);
-  } else if (/^\s*\];?/.test(line) || /^\s*\},/.test(line)) {
-    if (currentName && currentRows.length) results.push([currentName, currentRows]);
-    currentName = null;
-    currentRows = [];
-  }
-}
-if (currentName && currentRows.length) results.push([currentName, currentRows]);
-
+const files = ['src/art/sprites.ts', 'src/art/enemies.ts', 'src/art/bosses.ts'];
+const tmp = mkdtempSync(join(tmpdir(), 'art-check-'));
 let ok = true;
-for (const [name, rows] of results) {
+
+// 转译 TS -> ESM JS 到临时目录（处理相对导入 enemies -> bosses）
+for (const f of files) {
+  const src = readFileSync(f, 'utf8');
+  const out = transformSync(src, { loader: 'ts', format: 'esm' }).code
+    .replace(/from\s+'\.\/(\w+)'/g, "from './$1.mjs'");
+  const name = f.split('/').pop().replace('.ts', '.mjs');
+  writeFileSync(join(tmp, name), out);
+}
+
+function checkGrid(owner, label, rows, palette) {
   const w = rows[0].length;
-  rows.forEach((r, i) => {
-    if (r.length !== w) {
-      console.error(`FAIL ${name}: row ${i} width ${r.length} != ${w}  "${r}"`);
+  rows.forEach((row, y) => {
+    if (row.length !== w) {
+      console.error(`FAIL ${owner}.${label}: row ${y} width ${row.length} != ${w}`);
       ok = false;
     }
+    for (const ch of row) {
+      if (ch === '.') continue;
+      if (palette[ch] === undefined) {
+        console.error(`FAIL ${owner}.${label}: unknown char "${ch}" (not in palette)`);
+        ok = false;
+        return;
+      }
+    }
   });
-  console.log(`${name}: ${rows.length} rows x ${w}px ${rows.every((r) => r.length === w) ? 'OK' : ''}`);
 }
+
+const sprites = await import(pathToFileURL(join(tmp, 'sprites.mjs')).href);
+for (const [id, art] of Object.entries(sprites.CHARACTER_ART)) {
+  checkGrid(id, 'idle', art.idle, art.palette);
+  checkGrid(id, 'walk', art.walk, art.palette);
+  checkGrid(id, 'portrait', art.portrait, art.palette);
+}
+
+const enemies = await import(pathToFileURL(join(tmp, 'enemies.mjs')).href);
+for (const [id, art] of Object.entries(enemies.ENEMY_ART)) {
+  art.frames.forEach((fr, i) => checkGrid(id, `frame${i}`, fr, art.palette));
+}
+checkGrid('yuuka', 'sprite', enemies.YUUKA_ART.sprite, enemies.YUUKA_ART.palette);
+
+const bosses = await import(pathToFileURL(join(tmp, 'bosses.mjs')).href);
+for (const [id, art] of Object.entries(bosses.BOSS_ART)) {
+  art.frames.forEach((fr, i) => checkGrid(id, `frame${i}`, fr, art.palette));
+}
+
+rmSync(tmp, { recursive: true, force: true });
+console.log(ok ? 'ALL ART OK' : 'ART ERRORS FOUND');
 process.exit(ok ? 0 : 1);

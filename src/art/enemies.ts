@@ -17,6 +17,7 @@ const MECH = {
   O: 0xffa04f, // 橙
   C: 0x54c8f0, // 青
   G: 0x7ee08a, // 绿
+  g: 0xc2f0c4, // 绿高光
   P: 0x9a6ad4, // 紫
   Y: 0xffd166, // 黄
 };
